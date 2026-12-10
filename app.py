@@ -286,9 +286,18 @@ def claim_lead(lead_id: int, user: User = Depends(current_user), tenant: int = D
 # --------------------------------------------------------------------------- notes
 @app.get("/leads/{lead_id}/notes", response_model=list[NoteOut])
 def list_notes(lead_id: int, tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
-    notes = db.query(Note).filter(Note.lead_id == lead_id).order_by(Note.created_at.desc()).all()
-    return [NoteOut(id=n.id, lead_id=n.lead_id, author=n.author.name, body=n.body, created_at=n.created_at)
-            for n in notes]
+    # Start from the tenant's lead so an empty note list is distinct from an inaccessible lead.
+    rows = (db.query(Note, User.name)
+            .select_from(Lead)
+            .join(Tenant, Tenant.id == Lead.tenant_id)
+            .outerjoin(Lead.notes)
+            .outerjoin(Note.author.and_(User.tenant_id == Lead.tenant_id))
+            .filter(Lead.id == lead_id, Lead.tenant_id == tenant)
+            .order_by(Note.created_at.desc()).all())
+    if not rows:
+        raise HTTPException(404, "lead not found")
+    return [NoteOut(id=note.id, lead_id=note.lead_id, author=author, body=note.body, created_at=note.created_at)
+            for note, author in rows if note is not None and author is not None]
 
 
 @app.post("/leads/{lead_id}/notes", response_model=NoteOut)

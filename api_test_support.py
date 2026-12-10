@@ -27,8 +27,12 @@ class ApiTestCase(unittest.IsolatedAsyncioTestCase):
         crm.app.dependency_overrides[crm.get_db] = get_test_db
         self.addCleanup(crm.app.dependency_overrides.pop, crm.get_db)
 
-    async def request(self, method, path, tenant, *, query=None, payload=None):
-        headers = [(b"x-tenant-id", str(tenant).encode())]
+    async def request(self, method, path, tenant, *, user=None, query=None, payload=None):
+        headers = []
+        if tenant is not None:
+            headers.append((b"x-tenant-id", str(tenant).encode()))
+        if user is not None:
+            headers.append((b"x-user-id", str(user).encode()))
         body = b""
         if payload is not None:
             headers.append((b"content-type", b"application/json"))
