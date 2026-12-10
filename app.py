@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
                         Text, create_engine, text)
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
@@ -218,11 +219,25 @@ def create_lead(payload: LeadIn, tenant: int = Depends(tenant_id), db: Session =
     return lead_out(lead)
 
 
+def validate_pagination_integer(value: object) -> object:
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip()) is None:
+        raise ValueError("must be an integer")
+    return value
+
+
 @app.get("/leads", response_model=list[LeadOut])
-def list_leads(q: Optional[str] = None, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-               tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
+def list_leads(
+    q: Optional[str] = None,
+    page: Annotated[int, Query(ge=1), BeforeValidator(validate_pagination_integer)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100), BeforeValidator(validate_pagination_integer)] = 20,
+    tenant: int = Depends(tenant_id),
+    db: Session = Depends(get_db),
+):
     """List leads for the tenant, newest first. `q` does a case-insensitive match on name or company."""
     offset = (page - 1) * page_size
+    # SQLite requires signed 64-bit offsets. A page beyond that range is necessarily empty.
+    if offset >= 2**63:
+        return []
     if q:
         # free-text search; we build the SQL by hand because the ORM's ilike was slow on big tenants
         sql = text(
@@ -239,7 +254,7 @@ def list_leads(q: Optional[str] = None, page: int = Query(1, ge=1), page_size: i
         rows = db.query(Lead).filter(Lead.id.in_(ids)).order_by(Lead.id.desc()).all() if ids else []
     else:
         rows = (db.query(Lead).filter(Lead.tenant_id == tenant)
-                .order_by(Lead.id.desc()).offset(offset).limit(page_size + 1).all())
+                .order_by(Lead.id.desc()).offset(offset).limit(page_size).all())
     return [lead_out(l) for l in rows]
 
 
