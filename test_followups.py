@@ -1,26 +1,14 @@
-import json
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
 import app as crm
+from api_test_support import ApiTestCase
 
 
-class FollowUpTests(unittest.IsolatedAsyncioTestCase):
+class FollowUpTests(ApiTestCase):
     def setUp(self):
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        db_path = Path(directory.name) / "test.db"
-        engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
-        self.addCleanup(engine.dispose)
-        self.session = sessionmaker(bind=engine)
-        crm.Base.metadata.create_all(engine)
-
+        super().setUp()
         timezones = {
             1: "Asia/Kolkata",
             2: "America/New_York",
@@ -34,43 +22,6 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
                 db.add(crm.Tenant(id=tenant, name=f"Tenant {tenant}", timezone=tz))
                 db.add(crm.Lead(id=tenant, tenant_id=tenant, name=f"Lead {tenant}"))
 
-        def get_test_db():
-            with self.session() as db:
-                yield db
-
-        crm.app.dependency_overrides[crm.get_db] = get_test_db
-        self.addCleanup(crm.app.dependency_overrides.pop, crm.get_db)
-
-    async def request(self, method, path, tenant, *, query=b"", payload=None):
-        headers = [(b"x-tenant-id", str(tenant).encode())]
-        body = b""
-        if payload is not None:
-            headers.append((b"content-type", b"application/json"))
-            body = json.dumps(payload).encode()
-
-        messages = []
-
-        async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        async def send(message):
-            messages.append(message)
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": method,
-            "scheme": "http",
-            "path": path,
-            "query_string": query,
-            "root_path": "",
-            "headers": headers,
-        }
-        await crm.app(scope, receive, send)
-        body = b"".join(message["body"] for message in messages if message["type"] == "http.response.body")
-        return messages[0]["status"], json.loads(body)
-
     async def schedule(self, due_local, *, tenant=1, lead=None, note=None):
         lead = tenant if lead is None else lead
         return await self.request(
@@ -82,7 +33,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(crm, "datetime") as clock:
             clock.now.return_value = now
             status, body = await self.request(
-                "GET", "/followups/due", tenant, query=f"within_minutes={within_minutes}".encode(),
+                "GET", "/followups/due", tenant, query={"within_minutes": within_minutes},
             )
         self.assertEqual(status, 200, body)
         return body

@@ -225,10 +225,17 @@ def list_leads(q: Optional[str] = None, page: int = Query(1, ge=1), page_size: i
     offset = (page - 1) * page_size
     if q:
         # free-text search; we build the SQL by hand because the ORM's ilike was slow on big tenants
-        sql = text(f"SELECT id FROM leads WHERE tenant_id = {tenant} AND "
-                   f"(lower(name) LIKE lower('%{q}%') OR lower(company) LIKE lower('%{q}%')) "
-                   f"ORDER BY id DESC LIMIT {page_size} OFFSET {offset}")
-        ids = [r[0] for r in db.execute(sql)]
+        sql = text(
+            "SELECT id FROM leads WHERE tenant_id = :tenant AND "
+            "(lower(name) LIKE lower(:pattern) OR lower(company) LIKE lower(:pattern)) "
+            "ORDER BY id DESC LIMIT :page_size OFFSET :offset"
+        )
+        ids = db.scalars(sql, {
+            "tenant": tenant,
+            "pattern": f"%{q}%",
+            "page_size": page_size,
+            "offset": offset,
+        }).all()
         rows = db.query(Lead).filter(Lead.id.in_(ids)).order_by(Lead.id.desc()).all() if ids else []
     else:
         rows = (db.query(Lead).filter(Lead.tenant_id == tenant)
