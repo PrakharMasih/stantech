@@ -15,10 +15,10 @@ class ApiTestCase(unittest.IsolatedAsyncioTestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         db_path = Path(directory.name) / "test.db"
-        engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
-        self.addCleanup(engine.dispose)
-        self.session = sessionmaker(bind=engine)
-        crm.Base.metadata.create_all(engine)
+        self.engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+        self.addCleanup(self.engine.dispose)
+        self.session = sessionmaker(bind=self.engine)
+        crm.Base.metadata.create_all(self.engine)
 
         def get_test_db():
             with self.session() as db:

@@ -20,7 +20,7 @@ from typing import Annotated, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
-                        Text, create_engine, text)
+                        Text, case, create_engine, text, update)
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -270,17 +270,23 @@ def get_lead(lead_id: int, tenant: int = Depends(tenant_id), db: Session = Depen
 def claim_lead(lead_id: int, user: User = Depends(current_user), tenant: int = Depends(tenant_id),
                db: Session = Depends(get_db)):
     """A rep (or the agent on a rep's behalf) takes ownership of an unowned lead."""
-    lead = db.query(Lead).filter(Lead.id == lead_id, Lead.tenant_id == tenant).first()
-    if not lead:
+    scope = (Lead.id == lead_id, Lead.tenant_id == tenant)
+    # Ownership and stage are updated only if this lead is still unowned at write time.
+    result = db.execute(
+        update(Lead).where(*scope, Lead.owner_id.is_(None)).values(
+            owner_id=user.id,
+            stage=case((Lead.stage == "new", "contacted"), else_=Lead.stage),
+        ),
+        execution_options={"synchronize_session": False},
+    )
+    lead = db.query(Lead).filter(*scope).populate_existing().one_or_none()
+    if lead is None:
         raise HTTPException(404, "lead not found")
-    if lead.owner_id is not None:
+    if result.rowcount != 1:
         raise HTTPException(409, f"lead already owned by user {lead.owner_id}")
-    lead.owner_id = user.id
-    if lead.stage == "new":
-        lead.stage = "contacted"
+    response = lead_out(lead)
     db.commit()
-    db.refresh(lead)
-    return lead_out(lead)
+    return response
 
 
 # --------------------------------------------------------------------------- notes
