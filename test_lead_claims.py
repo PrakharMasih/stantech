@@ -1,8 +1,4 @@
-import asyncio
 import unittest
-from threading import Barrier
-
-from sqlalchemy import event
 
 import app as crm
 from api_test_support import ApiTestCase
@@ -32,17 +28,7 @@ class LeadClaimTests(ApiTestCase):
         return await self.request("POST", f"/leads/{lead}/claim", tenant, user=user)
 
     async def concurrent_claims(self, first, second):
-        gate = Barrier(2, timeout=5)
-
-        def wait_before_update(connection, cursor, statement, parameters, context, executemany):
-            if statement.startswith("UPDATE leads "):
-                gate.wait()
-
-        event.listen(self.engine, "before_cursor_execute", wait_before_update)
-        try:
-            return await asyncio.gather(self.claim(*first), self.claim(*second))
-        finally:
-            event.remove(self.engine, "before_cursor_execute", wait_before_update)
+        return await self.concurrent_requests("UPDATE leads ", self.claim(*first), self.claim(*second))
 
     def assert_stored_lead(self, lead_id, *, owner, stage):
         with self.session() as db:

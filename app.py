@@ -20,7 +20,7 @@ from typing import Annotated, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
-                        Text, case, create_engine, text, update)
+                        Text, case, create_engine, insert, literal, select, text, update)
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -365,19 +365,39 @@ def due_followups(within_minutes: int = 60, tenant: int = Depends(tenant_id), db
 
 # --------------------------------------------------------------------------- messages
 @app.post("/messages", response_model=MessageOut)
-def send_message(payload: MessageIn, idempotency_key: Optional[str] = Header(None),
+def send_message(payload: MessageIn, idempotency_key: Optional[str] = Header(None, pattern=r"\S"),
                  user: User = Depends(current_user), tenant: int = Depends(tenant_id),
                  db: Session = Depends(get_db)):
-    """Queue an outbound message to a lead. Callers may send an Idempotency-Key header."""
+    """Queue a message or return the existing message for a matching tenant idempotency key."""
     lead = db.query(Lead).filter(Lead.id == payload.lead_id, Lead.tenant_id == tenant).first()
     if not lead:
         raise HTTPException(404, "lead not found")
-    msg = OutboundMessage(tenant_id=tenant, lead_id=lead.id, channel=payload.channel,
-                          body=payload.body, idempotency_key=idempotency_key)
-    db.add(msg)
+    values = {
+        "tenant_id": tenant,
+        "lead_id": lead.id,
+        "channel": payload.channel,
+        "body": payload.body,
+        "idempotency_key": idempotency_key,
+    }
+    if idempotency_key is None:
+        msg = OutboundMessage(**values)
+        db.add(msg)
+        db.flush()
+    else:
+        same_key = select(OutboundMessage).where(
+            OutboundMessage.tenant_id == tenant, OutboundMessage.idempotency_key == idempotency_key,
+        )
+        # SQLite serializes writes, so the existence check and insert are one statement.
+        new_message = select(*(literal(value) for value in values.values())).where(~same_key.exists())
+        db.execute(insert(OutboundMessage.__table__).from_select(values.keys(), new_message))
+        # Earlier versions allowed duplicates. The first message remains the canonical result.
+        msg = db.scalars(same_key.order_by(OutboundMessage.id).limit(1)).one()
+        if (msg.lead_id, msg.channel, msg.body) != (lead.id, payload.channel, payload.body):
+            raise HTTPException(409, "idempotency key already used for a different message")
+
+    response = MessageOut(id=msg.id, lead_id=msg.lead_id, channel=msg.channel, status=msg.status)
     db.commit()
-    db.refresh(msg)
-    return MessageOut(id=msg.id, lead_id=msg.lead_id, channel=msg.channel, status=msg.status)
+    return response
 
 
 @app.get("/messages", response_model=list[MessageOut])
