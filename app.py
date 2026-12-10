@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
                         Text, create_engine, text)
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crm.db")
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
@@ -148,7 +148,13 @@ class NoteOut(BaseModel):
 
 
 class FollowUpIn(BaseModel):
-    due_local: datetime = Field(..., description="Local wall-clock time, e.g. 2026-12-15T09:00:00")
+    due_local: datetime = Field(
+        ...,
+        description=(
+            "Wall-clock time in the tenant's timezone, e.g. 2026-12-15T09:00:00. "
+            "An explicit UTC offset specifies the instant and is required for a repeated local time."
+        ),
+    )
     note: Optional[str] = None
 
 
@@ -182,6 +188,24 @@ def lead_out(l: Lead) -> LeadOut:
 
 def to_local(dt_utc: datetime, tz: str) -> str:
     return dt_utc.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M %Z")
+
+
+def followup_due_utc(due_local: datetime, tz: ZoneInfo) -> datetime:
+    if due_local.utcoffset() is not None:
+        return due_local.astimezone(timezone.utc).replace(tzinfo=None)
+
+    # Try both occurrences of a repeated wall time. A skipped wall time cannot round-trip.
+    candidates = set()
+    for fold in (0, 1):
+        utc = due_local.replace(tzinfo=tz, fold=fold).astimezone(timezone.utc)
+        if utc.astimezone(tz).replace(tzinfo=None) == due_local:
+            candidates.add(utc)
+
+    if not candidates:
+        raise HTTPException(422, "due_local does not exist in the tenant timezone")
+    if len(candidates) > 1:
+        raise HTTPException(422, "due_local is ambiguous in the tenant timezone; supply an explicit UTC offset")
+    return candidates.pop().replace(tzinfo=None)
 
 
 # --------------------------------------------------------------------------- leads
@@ -265,24 +289,35 @@ def add_note(lead_id: int, payload: NoteIn, user: User = Depends(current_user),
 @app.post("/leads/{lead_id}/followups", response_model=FollowUpOut)
 def schedule_followup(lead_id: int, payload: FollowUpIn, tenant: int = Depends(tenant_id),
                       db: Session = Depends(get_db)):
-    """Schedule a follow-up at a local wall-clock time in the tenant's timezone."""
+    """Schedule a follow-up using the tenant timezone or an explicit UTC offset."""
     lead = db.query(Lead).filter(Lead.id == lead_id, Lead.tenant_id == tenant).first()
     if not lead:
         raise HTTPException(404, "lead not found")
-    t = db.query(Tenant).get(tenant)
-    due_utc = payload.due_local.replace(tzinfo=None)   # normalise to naive UTC for storage
+    t = db.get(Tenant, tenant)
+    if t is None:
+        raise HTTPException(404, "tenant not found")
+    try:
+        tz = ZoneInfo(t.timezone)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise HTTPException(500, "Invalid tenant timezone") from exc
+    try:
+        due_utc = followup_due_utc(payload.due_local, tz)
+        due_local = to_local(due_utc, t.timezone)
+    except OverflowError as exc:
+        raise HTTPException(422, "due_local is outside the supported datetime range") from exc
+
     fu = FollowUp(tenant_id=tenant, lead_id=lead.id, due_at_utc=due_utc, note=payload.note)
     db.add(fu)
     db.commit()
     db.refresh(fu)
     return FollowUpOut(id=fu.id, lead_id=fu.lead_id, due_at_utc=fu.due_at_utc,
-                       due_local=to_local(fu.due_at_utc, t.timezone), note=fu.note, done=fu.done)
+                       due_local=due_local, note=fu.note, done=fu.done)
 
 
 @app.get("/followups/due", response_model=list[FollowUpOut])
 def due_followups(within_minutes: int = 60, tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
     """Follow-ups due in the next `within_minutes` minutes (the agent polls this every minute)."""
-    t = db.query(Tenant).get(tenant)
+    t = db.get(Tenant, tenant)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     horizon = now + timedelta(minutes=within_minutes)
     rows = (db.query(FollowUp).filter(FollowUp.tenant_id == tenant, FollowUp.done == False,
